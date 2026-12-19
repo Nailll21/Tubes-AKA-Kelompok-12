@@ -49,16 +49,69 @@ function formatFibValue(valStr) {
   return `${valStr.slice(0, 8)}...${valStr.slice(-5)} (${valStr.length} digit)`;
 }
 
+function splitCSVLine(line, delimiter) {
+  const cells = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseCSVNumber(raw, delimiter) {
+  if (raw === undefined || raw === null) return NaN;
+  let cleaned = String(raw).trim().replace(/^"|"$/g, '').replace(/\s+/g, '');
+  if (!cleaned) return NaN;
+
+  if (delimiter === ';') {
+    if (cleaned.includes(',') && cleaned.includes('.')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else if (cleaned.includes(',')) {
+      cleaned = cleaned.replace(',', '.');
+    }
+  } else {
+    cleaned = cleaned.replace(/,/g, '');
+  }
+
+  return parseFloat(cleaned);
+}
+
+/**
+ * Parse CSV format Yahoo Finance / Kaggle Stock Market Dataset
+ * (Date,Open,High,Low,Close,Volume) maupun format Excel (pemisah ';' & desimal ',')
+ */
 function parseStockCSV(csvText, label) {
   const lines = csvText
     .split(/\r?\n/)
-    .map((l) => l.trim())
+    .map((l) => l.replace(/^\uFEFF/, '').trim())
     .filter(Boolean);
   if (lines.length < 5) {
     throw new Error('File CSV harus memiliki header dan minimal 4 baris data historis.');
   }
 
-  const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
+  const headerLine = lines[0];
+  const delimiter =
+    headerLine.split(';').length > headerLine.split(',').length ? ';' : ',';
+
+  const headers = splitCSVLine(headerLine, delimiter).map((h) =>
+    h.replace(/^"|"$/g, '').trim().toLowerCase()
+  );
   const dateIdx = headers.findIndex((h) => h.includes('date'));
   const highIdx = headers.findIndex((h) => h === 'high');
   const lowIdx = headers.findIndex((h) => h === 'low');
@@ -70,15 +123,15 @@ function parseStockCSV(csvText, label) {
 
   const rows = [];
   for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(',');
-    const close = parseFloat(cols[closeIdx]);
+    const cols = splitCSVLine(lines[i], delimiter);
+    const close = parseCSVNumber(cols[closeIdx], delimiter);
     if (Number.isNaN(close)) continue;
-    const high = highIdx !== -1 ? parseFloat(cols[highIdx]) || close : close;
-    const low = lowIdx !== -1 ? parseFloat(cols[lowIdx]) || close : close;
+    const parsedHigh = highIdx !== -1 ? parseCSVNumber(cols[highIdx], delimiter) : NaN;
+    const parsedLow = lowIdx !== -1 ? parseCSVNumber(cols[lowIdx], delimiter) : NaN;
     rows.push({
-      date: cols[dateIdx]?.trim() || `Hari-${i}`,
-      high,
-      low,
+      date: cols[dateIdx]?.replace(/^"|"$/g, '').trim() || `Hari-${i}`,
+      high: Number.isNaN(parsedHigh) ? close : parsedHigh,
+      low: Number.isNaN(parsedLow) ? close : parsedLow,
       close,
     });
   }
@@ -87,8 +140,13 @@ function parseStockCSV(csvText, label) {
     throw new Error('Data harga historis yang valid kurang dari 4 baris.');
   }
 
+  // Ambil 120 hari terakhir agar titik Swing A, B, C relevan
   const recent = rows.length > 120 ? rows.slice(-120) : rows;
 
+  // Deteksi 3 titik Fibonacci Extension:
+  // A = Swing Low pada 2/3 periode awal
+  // B = Swing High tertinggi setelah A
+  // C = Pullback Low terendah setelah B (atau close terakhir jika belum pullback)
   const splitA = Math.max(2, Math.floor(recent.length * 0.65));
   let idxA = 0;
   for (let i = 1; i < splitA; i++) {
@@ -108,6 +166,7 @@ function parseStockCSV(csvText, label) {
   return {
     label,
     totalRows: rows.length,
+    windowRows: recent.length,
     latest: recent[recent.length - 1],
     pointA: { price: recent[idxA].low, date: recent[idxA].date },
     pointB: { price: recent[idxB].high, date: recent[idxB].date },
@@ -125,6 +184,7 @@ export default function App() {
   const [progress, setProgress] = useState(null);
   const [scaleType, setScaleType] = useState('linear');
 
+  // State dataset saham nyata (Yahoo Finance / Kaggle CSV)
   const [selectedTicker, setSelectedTicker] = useState('AAPL');
   const [stockData, setStockData] = useState(null);
   const [stockError, setStockError] = useState('');
@@ -134,6 +194,7 @@ export default function App() {
   const activeRunIdRef = useRef(0);
   const chartRef = useRef(null);
 
+  // Load CSV saham nyata dari public/data/<TICKER>.csv
   const loadBuiltinCSV = useCallback(async (ticker) => {
     setStockError('');
     try {
@@ -147,7 +208,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadBuiltinCSV(selectedTicker);
+    if (BUILTIN_TICKERS.includes(selectedTicker)) {
+      loadBuiltinCSV(selectedTicker);
+    }
   }, [selectedTicker, loadBuiltinCSV]);
 
   const handleUploadCSV = (e) => {
@@ -295,6 +358,7 @@ export default function App() {
     };
   }, [createWorker, runBenchmark]);
 
+  // Hitung target harga Fibonacci Extension dari dataset saham & hasil F(n) terbaru
   const extensionTargets = useMemo(() => {
     if (!stockData) return null;
     if (stockData.pointC.price <= stockData.pointA.price) {
@@ -612,7 +676,7 @@ export default function App() {
               </h2>
               <p className="text-xs text-zinc-400">
                 {stockData
-                  ? `Dataset aktif: ${stockData.label} (${stockData.totalRows} hari perdagangan) • Close terakhir: $${stockData.latest.close.toFixed(2)} (${stockData.latest.date})`
+                  ? `Dataset aktif: ${stockData.label} (${stockData.totalRows} hari perdagangan; swing A-B-C dari ${stockData.windowRows ?? Math.min(stockData.totalRows, 120)} hari terakhir) • Close terakhir: $${stockData.latest.close.toFixed(2)} (${stockData.latest.date})`
                   : 'Memuat data historis saham...'}
               </p>
             </div>
